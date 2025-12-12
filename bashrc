@@ -147,9 +147,8 @@ fi
 
 export GOPATH=$HOME/go
 export GOBIN=$HOME/go/bin
-export GOROOT=${GOROOT:-$HOME/.local/share/go}
 
-export PATH=$PATH:$GOROOT/bin:$GOBIN
+export PATH=$PATH:/usr/local/go/bin:$GOPATH/bin
 
 
 alias docker_clean='docker network prune -f || true && docker kill $(docker ps -q)'
