@@ -165,7 +165,7 @@ cmd_restore() {
 
   # Create sessions & windows. First window of a session -> new-session; the rest
   # -> new-window. (Skip a session that already exists on the live server.)
-  local -A made=()
+  local -A made=() launched=()
   while IFS="$TAB" read -r type a b c _; do
     [ "$type" = W ] || continue
     local sess="$a" widx="$b" wname="$c"
@@ -206,16 +206,24 @@ cmd_restore() {
     # launch agents / cd in each pane, matched by creation order
     mapfile -t pane_ids < <( [ "$print_only" = 1 ] && seq 0 $((npanes-1)) || tmux list-panes -t "$wt" -F '#{pane_id}' )
     for ((i=0; i<npanes && i<${#pane_ids[@]}; i++)); do
-      local pcwd agent sid cmd target
+      local pcwd agent sid cmd target cdcmd
       pcwd=$(cut -f2 <<<"${panes[$i]}"); pcwd="${pcwd:-$HOME}"
       agent=$(cut -f3 <<<"${panes[$i]}")
       sid=$(cut -f4 <<<"${panes[$i]}")
       cmd=$(resume_cmd "$agent" "$sid")
       target="${pane_ids[$i]}"
-      if [ -n "$cmd" ]; then
-        SEND "$target" "cd '$pcwd' && $cmd"
+      # Wait for the pane's cwd to exist before using it: dirs on network/FUSE
+      # mounts (e.g. gcsfuse) may not be mounted yet right after a reboot.
+      cdcmd="until cd '$pcwd' 2>/dev/null; do echo \"waiting for $pcwd ...\"; sleep 2; done"
+      if [ -z "$cmd" ]; then
+        SEND "$target" "cd '$pcwd' 2>/dev/null || cd ~"
+      elif [ -n "$sid" ] && { [ -n "${launched[$sid]:-}" ] || pgrep -f "$sid" >/dev/null 2>&1; }; then
+        # This exact chat/session is already running (another pane or a process
+        # that survived) — resuming it twice => SQLite "database busy". Skip.
+        SEND "$target" "$cdcmd   # skip auto-resume: $agent $sid already running"
       else
-        SEND "$target" "cd '$pcwd'"
+        [ -n "$sid" ] && launched[$sid]=1
+        SEND "$target" "$cdcmd && $cmd"
       fi
     done
   done <<< "$wlist"
