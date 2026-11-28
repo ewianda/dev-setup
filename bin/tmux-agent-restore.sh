@@ -5,8 +5,15 @@
 #
 # tmux processes die on reboot, but the agent CLIs persist their conversations
 # on disk:
-#   - claude:        ~/.claude/projects/<cwd>/<uuid>.jsonl   (claude --continue resumes latest in cwd)
-#   - cursor-agent:  ~/.cursor/chats/<workspace-hash>/...    (cursor-agent resume resumes latest for cwd)
+#   - claude:        ~/.claude/projects/<cwd-slug>/<session-id>.jsonl
+#   - cursor-agent:  ~/.cursor/chats/<md5(cwd)>/<chat-id>/
+#
+# To GUARANTEE the exact same conversation comes back, snapshot captures each
+# pane's session/chat id (from the running process's args, else the newest
+# on-disk conversation for that cwd) and restore resumes it explicitly:
+#   claude --resume <id>   /   cursor-agent --resume <id>
+# If no id can be determined it falls back to `claude --continue` /
+# `cursor-agent resume` (latest conversation for that cwd).
 #
 # So the plan is: SNAPSHOT the live tmux layout (sessions/windows/panes + each
 # pane's cwd and which agent runs in it) BEFORE the reboot, then RESTORE it
@@ -39,22 +46,45 @@ _descendants() {               # echo all descendant PIDs of $1
     echo "$c"; _descendants "$c"
   done
 }
-pane_agent() {                 # echo: claude | cursor-agent | none
-  local pane_pid=$1
-  local pids="$pane_pid" blob c
-  while read -r c; do [ -n "$c" ] && pids="$pids,$c"; done < <(_descendants "$pane_pid")
-  blob=$(ps -o args= -p "$pids" 2>/dev/null)
-  if   grep -q 'cursor-agent'            <<<"$blob"; then echo cursor-agent
-  elif grep -qE '(^|/)claude([[:space:]]|$)' <<<"$blob"; then echo claude
-  else echo none
-  fi
+# Find the agent process pid inside a pane's tree. Echo "<pid> <agent>" or nothing.
+pane_agent_pid() {             # $1 = pane_pid
+  local p args
+  for p in "$1" $(_descendants "$1"); do
+    args=$(ps -o args= -p "$p" 2>/dev/null) || continue
+    if   grep -q 'cursor-agent'                <<<"$args"; then echo "$p cursor-agent"; return; fi
+    if   grep -qE '(^|/)claude([[:space:]]|$)' <<<"$args"; then echo "$p claude";       return; fi
+  done
 }
 
-# ---- the command that brings an agent back in a given directory ----
-resume_cmd() {                 # $1 = agent
+# Resolve the exact session/chat id for an agent so restore is deterministic.
+# Priority: (1) the id already on the process command line, else (2) the newest
+# on-disk conversation for that cwd. Echoes the id, or nothing if unknown.
+UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+agent_session_id() {           # $1 = agent_pid  $2 = agent  $3 = cwd
+  local id slug h
+  # (1) id passed on the command line (e.g. `--resume <id>` / `--resume=<id>`)
+  id=$(ps -o args= -p "$1" 2>/dev/null | grep -oE "$UUID_RE" | head -1)
+  if [ -n "$id" ]; then echo "$id"; return; fi
+  # (2) newest conversation on disk for this cwd
+  case "$2" in
+    claude)
+      slug=$(printf '%s' "$3" | sed 's#[/.]#-#g')
+      ls -t "$HOME/.claude/projects/$slug"/*.jsonl 2>/dev/null | head -1 \
+        | xargs -r basename 2>/dev/null | sed 's/\.jsonl$//'
+      ;;
+    cursor-agent)
+      h=$(printf '%s' "$3" | md5sum | cut -d' ' -f1)
+      ls -dt "$HOME/.cursor/chats/$h"/*/ 2>/dev/null | head -1 \
+        | xargs -r basename 2>/dev/null
+      ;;
+  esac
+}
+
+# ---- the command that brings an agent back, pinned to its id when known ----
+resume_cmd() {                 # $1 = agent  $2 = session id (optional)
   case "$1" in
-    claude)       echo 'claude --continue' ;;      # latest conversation in this cwd
-    cursor-agent) echo 'cursor-agent resume' ;;    # latest chat for this workspace
+    claude)       [ -n "${2:-}" ] && echo "claude --resume $2"       || echo 'claude --continue' ;;
+    cursor-agent) [ -n "${2:-}" ] && echo "cursor-agent --resume $2" || echo 'cursor-agent resume' ;;
     *)            echo '' ;;
   esac
 }
@@ -75,11 +105,14 @@ cmd_snapshot() {
     printf 'W\t%s\t%s\t%s\t%s\n' "$sess" "$widx" "$wname" "$wlayout" >> "$SNAPFILE"
   done < <(tmux list-windows -a -F "#{session_name}${TAB}#{window_index}${TAB}#{window_name}${TAB}#{window_layout}")
 
-  # Panes (cwd + detected agent)
-  local sess widx pidx cwd ppid agent
+  # Panes (cwd + detected agent + exact session id so resume is deterministic)
+  local sess widx pidx cwd ppid info apid agent sid
   while IFS="$TAB" read -r sess widx pidx cwd ppid; do
-    agent=$(pane_agent "$ppid")
-    printf 'P\t%s\t%s\t%s\t%s\t%s\n' "$sess" "$widx" "$pidx" "$cwd" "$agent" >> "$SNAPFILE"
+    info=$(pane_agent_pid "$ppid"); apid=${info% *}; agent=${info#* }
+    [ -z "$info" ] && agent=none
+    sid=""
+    [ "$agent" != none ] && sid=$(agent_session_id "$apid" "$agent" "$cwd")
+    printf 'P\t%s\t%s\t%s\t%s\t%s\t%s\n' "$sess" "$widx" "$pidx" "$cwd" "$agent" "$sid" >> "$SNAPFILE"
   done < <(tmux list-panes -a -F "#{session_name}${TAB}#{window_index}${TAB}#{pane_index}${TAB}#{pane_current_path}${TAB}#{pane_pid}")
 
   echo "Snapshot written to $SNAPFILE"
@@ -90,15 +123,16 @@ cmd_snapshot() {
 cmd_show() {
   [ -f "$SNAPFILE" ] || die "no snapshot at $SNAPFILE (run 'snapshot' first)."
   echo "---- restore plan ($SNAPFILE) ----"
-  local sess widx wname pidx cwd agent
+  local sess widx wname pidx cwd agent sid
   while IFS="$TAB" read -r sess; do
     echo "session: $sess"
     while IFS="$TAB" read -r _ _ widx wname _; do
       echo "  window $widx [$wname]"
-      awk -F"$TAB" -v s="$sess" -v w="$widx" '$1=="P"&&$2==s&&$3==w{print $4"\t"$5"\t"$6}' "$SNAPFILE" \
-        | sort -n | while IFS="$TAB" read -r pidx cwd agent; do
+      awk -F"$TAB" -v s="$sess" -v w="$widx" '$1=="P"&&$2==s&&$3==w{print $4"\t"$5"\t"$6"\t"$7}' "$SNAPFILE" \
+        | sort -n | while IFS="$TAB" read -r pidx cwd agent sid; do
             if [ "$agent" != none ]; then
-              printf "    pane %s  cwd=%s  agent=%s  -> %s\n" "$pidx" "$cwd" "$agent" "$(resume_cmd "$agent")"
+              printf "    pane %s  cwd=%s  agent=%s%s  -> %s\n" "$pidx" "$cwd" "$agent" \
+                "$([ -n "$sid" ] && echo " id=$sid")" "$(resume_cmd "$agent" "$sid")"
             else
               printf "    pane %s  cwd=%s  agent=none\n" "$pidx" "$cwd"
             fi
@@ -152,7 +186,7 @@ cmd_restore() {
   while IFS="$TAB" read -r sess widx wlayout; do
     # panes for this window, in order
     mapfile -t panes < <(awk -F"$TAB" -v s="$sess" -v w="$widx" \
-        '$1=="P"&&$2==s&&$3==w{print $4"\t"$5"\t"$6}' "$SNAPFILE" | sort -n)
+        '$1=="P"&&$2==s&&$3==w{print $4"\t"$5"\t"$6"\t"$7}' "$SNAPFILE" | sort -n)
     local npanes=${#panes[@]}; [ "$npanes" -eq 0 ] && continue
     # window target: find a stable ref by name+index is awkward across base-index
     # differences, so target by "session:window_index" and fall back to :name.
@@ -172,10 +206,11 @@ cmd_restore() {
     # launch agents / cd in each pane, matched by creation order
     mapfile -t pane_ids < <( [ "$print_only" = 1 ] && seq 0 $((npanes-1)) || tmux list-panes -t "$wt" -F '#{pane_id}' )
     for ((i=0; i<npanes && i<${#pane_ids[@]}; i++)); do
-      local pcwd agent cmd target
+      local pcwd agent sid cmd target
       pcwd=$(cut -f2 <<<"${panes[$i]}"); pcwd="${pcwd:-$HOME}"
       agent=$(cut -f3 <<<"${panes[$i]}")
-      cmd=$(resume_cmd "$agent")
+      sid=$(cut -f4 <<<"${panes[$i]}")
+      cmd=$(resume_cmd "$agent" "$sid")
       target="${pane_ids[$i]}"
       if [ -n "$cmd" ]; then
         SEND "$target" "cd '$pcwd' && $cmd"
