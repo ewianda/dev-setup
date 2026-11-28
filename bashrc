@@ -191,3 +191,12 @@ export LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/
 # tabtab source for packages
 # uninstall by removing these lines
 [ -f ~/.config/tabtab/bash/__tabtab.bash ] && . ~/.config/tabtab/bash/__tabtab.bash || true
+
+# tmux agent-session snapshot/restore (survive reboots, e.g. GPU driver upgrade)
+if [ -x "$HOME/tmux-agent-restore.sh" ]; then
+    alias agent-snap='$HOME/tmux-agent-restore.sh snapshot'   # run BEFORE reboot
+    alias agent-show='$HOME/tmux-agent-restore.sh show'       # preview restore plan
+    alias agent-restore='$HOME/tmux-agent-restore.sh restore' # run AFTER reboot
+    alias agent-reboot='$HOME/tmux-agent-restore.sh reboot'   # snapshot then reboot
+    agentrestore() { "$HOME/tmux-agent-restore.sh" "$@"; }    # snapshot|show|restore|reboot|install|uninstall
+fi
