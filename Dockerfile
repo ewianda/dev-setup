@@ -1,33 +1,22 @@
-# Use Ubuntu as the base image
+# Test harness for bootstrap.sh — runs the file-copy/agent steps as a non-root
+# user in a clean Ubuntu container and asserts the results.
 FROM ubuntu:22.04
 
-# Set environment variables
 ENV DEBIAN_FRONTEND=noninteractive
-# Install sudo and other essential packages
-RUN apt-get update && apt-get install -y \
-    sudo \
-    curl \
-    bash \
-    build-essential \
-    && apt-get clean
 
-# Add non-root user (testuser)
-RUN useradd -m testuser && echo "testuser:testuser" | chpasswd && adduser testuser sudo
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        sudo bash curl git ca-certificates \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Grant passwordless sudo to the testuser
-RUN echo "testuser ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+# Non-root user with passwordless sudo (bootstrap uses sudo for apt steps)
+RUN useradd -m -s /bin/bash testuser \
+    && echo "testuser ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 
-# Switch to root for copying and permissions
-#USER root
+USER testuser
+WORKDIR /home/testuser/dev-setup
 
-# Copy the script and vimrc into the container
+# Bring the repo in (respects .dockerignore)
+COPY --chown=testuser:testuser . .
 
-# Set the script and vimrc to be executable by the non-root user
-
-# Switch to non-root user
-#USER testuser
-#WORKDIR /home/testuser
-
-# Run the script
-#CMD ["./bootstrap.sh"]
-
+# Default: run the offline-safe steps and verify the agent tooling landed.
+CMD ["bash", "test/run.sh"]
